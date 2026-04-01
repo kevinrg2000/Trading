@@ -1,11 +1,10 @@
 /**
  * ExecutionEngine — places and manages orders via CCXT.
  *
- * Responsibilities:
- *   - Place market / limit orders with balance validation
- *   - Monitor open positions every tick and close at SL/TP
- *   - Enforce global maxOpenTrades across all symbols
- *   - Emit events consumed by the main loop
+ * monitorPositions() now applies 3-phase exit management per tick:
+ *   1. Static SL/TP hit check (original levels)
+ *   2. Dynamic trailing SL update (breakeven → trailing)
+ *   3. Early TP detection (reversal signals + sufficient profit)
  */
 
 import { Exchange } from 'ccxt';
@@ -21,11 +20,6 @@ import { TradeLogger } from '../learning/TradeLogger';
 import { CircuitBreaker } from '../utils/CircuitBreaker';
 import { logger } from '../utils/Logger';
 
-// Emitted events:
-//   'trade:opened'  → TradeRecord
-//   'trade:closed'  → TradeRecord
-//   'circuit:trip'  → CircuitBreakerState
-
 export class ExecutionEngine extends EventEmitter {
   private exchange: Exchange;
   private riskManager: RiskManager;
@@ -33,6 +27,8 @@ export class ExecutionEngine extends EventEmitter {
   private circuitBreaker: CircuitBreaker;
   private readonly maxOpenTrades: number;
   readonly symbol: string;
+
+  // HWM is now persisted in Supabase — no in-memory Map needed
 
   constructor(
     exchange: Exchange,
@@ -60,26 +56,19 @@ export class ExecutionEngine extends EventEmitter {
     indicators: IndicatorSnapshot,
     regime: MarketRegime
   ): Promise<TradeRecord | null> {
-    // Guard: circuit breaker
     if (this.circuitBreaker.isTriggered()) {
       logger.warn(`[${this.symbol}] Circuit breaker active — trade blocked`);
       return null;
     }
-
-    // Guard: balance
     if (!this.riskManager.hasSufficientBalance(balance)) return null;
 
     const allOpen = await this.tradeLogger.getOpenTrades();
 
-    // Guard: global max open trades across all symbols
     if (allOpen.length >= this.maxOpenTrades) {
       logger.debug(`[${this.symbol}] Max open trades reached (${allOpen.length}/${this.maxOpenTrades})`);
       return null;
     }
-
-    // Guard: one position per symbol at a time
-    const symbolOpen = allOpen.filter(t => t.symbol === this.symbol);
-    if (symbolOpen.length > 0) {
+    if (allOpen.some(t => t.symbol === this.symbol)) {
       logger.debug(`[${this.symbol}] Already have an open position — skipping`);
       return null;
     }
@@ -92,17 +81,18 @@ export class ExecutionEngine extends EventEmitter {
       const actualEntry = orderResult.price || currentPrice;
 
       const record = await this.tradeLogger.openTrade({
-        symbol:     this.symbol,
-        direction,
-        entryPrice: actualEntry,
-        amount:     sizing.amountBase,
-        costUsdt:   sizing.costUsdt,
-        slPrice:    sizing.slPrice,
-        tpPrice:    sizing.tpPrice,
-        openedAt:   Date.now(),
-        indicators,
-        regime,
+        symbol: this.symbol, direction,
+        entryPrice:    actualEntry,
+        amount:        sizing.amountBase,
+        costUsdt:      sizing.costUsdt,
+        slPrice:       sizing.slPrice,
+        tpPrice:       sizing.tpPrice,
+        openedAt:      Date.now(),
+        highWaterMark: actualEntry,   // TradeLogger will persist this
+        indicators, regime,
       });
+
+      // HWM initialised to entry price inside TradeLogger.openTrade
 
       this.emit('trade:opened', record);
       return record;
@@ -112,47 +102,110 @@ export class ExecutionEngine extends EventEmitter {
     }
   }
 
-  // ─── SL/TP Monitor ───────────────────────────────────────────────────────
+  // ─── Position Monitor ─────────────────────────────────────────────────────
 
   /**
-   * Call this on every price tick to check if any open trade for THIS symbol
-   * should be closed.
+   * Called every tick. Applies 3-phase exit logic:
+   *   1. Check if current SL/TP has been hit → close immediately
+   *   2. Compute new dynamic SL (breakeven or trail) → update in DB if improved
+   *   3. Check early TP signal → close to lock gains
+   *
+   * @param indicators  latest indicator snapshot — used for trailing distance
+   *                    and early TP detection. Pass null if not yet available.
    */
-  async monitorPositions(currentPrice: number): Promise<void> {
-    const allOpen    = await this.tradeLogger.getOpenTrades();
-    const myTrades   = allOpen.filter(t => t.symbol === this.symbol);
+  async monitorPositions(
+    currentPrice: number,
+    indicators: IndicatorSnapshot | null
+  ): Promise<void> {
+    const allOpen  = await this.tradeLogger.getOpenTrades();
+    const myTrades = allOpen.filter(t => t.symbol === this.symbol);
 
     for (const trade of myTrades) {
-      const exitReason = this.riskManager.checkExit(
-        trade.direction,
-        currentPrice,
-        trade.slPrice,
-        trade.tpPrice
-      );
-
-      if (!exitReason) continue;
-
       try {
-        const closeSide = trade.direction === 'BUY' ? 'SELL' : 'BUY';
-        await this.exchange.createMarketOrder(this.symbol, closeSide, trade.amount);
+        // ── 1. Static SL/TP hit ─────────────────────────────────────────────
+        const exitReason = this.riskManager.checkExit(
+          trade.direction, currentPrice, trade.slPrice, trade.tpPrice
+        );
 
-        const closed = await this.tradeLogger.closeTrade(trade.id, currentPrice, exitReason);
-        if (!closed) continue;
+        if (exitReason) {
+          await this.closePosition(trade, currentPrice, exitReason);
+          continue;
+        }
 
-        const tripped = this.circuitBreaker.registerPnl(closed.pnlUsdt ?? 0);
-        if (tripped) this.emit('circuit:trip', this.circuitBreaker.getState());
+        // Skip dynamic logic if we don't have indicators yet
+        if (!indicators) continue;
 
-        this.emit('trade:closed', closed);
+        // ── 2. Dynamic trailing SL ──────────────────────────────────────────
+        await this.updateHWM(trade, currentPrice);
+        const hwm = trade.highWaterMark;   // already updated by updateHWM above
+
+        const trailResult = this.riskManager.calcDynamicSL(
+          trade.direction, trade.entryPrice, currentPrice,
+          trade.slPrice, hwm, indicators
+        );
+
+        if (trailResult) {
+          await this.tradeLogger.updateTradeSL(trade.id, trailResult.newSL);
+          // Update local copy so early-TP check below uses latest SL
+          trade.slPrice = trailResult.newSL;
+
+          logger.info(`[${this.symbol}] SL updated → ${trailResult.phase.toUpperCase()} [${trade.id.slice(0, 8)}]`, {
+            oldSL:  trade.slPrice.toFixed(4),
+            newSL:  trailResult.newSL.toFixed(4),
+            reason: trailResult.reason,
+          });
+        }
+
+        // ── 3. Early Take-Profit ────────────────────────────────────────────
+        const takeEarly = this.riskManager.shouldTakeEarlyProfit(
+          trade.direction, trade.entryPrice, currentPrice, trade.tpPrice, indicators
+        );
+
+        if (takeEarly) {
+          logger.info(`[${this.symbol}] Early TP triggered [${trade.id.slice(0, 8)}]`, {
+            price:     currentPrice.toFixed(4),
+            profitPct: (((currentPrice - trade.entryPrice) / trade.entryPrice) * 100).toFixed(3) + '%',
+          });
+          await this.closePosition(trade, currentPrice, 'take_profit');
+        }
       } catch (err) {
-        logger.error(`[${this.symbol}] Failed to close position`, {
-          tradeId: trade.id,
-          error:   String(err),
+        logger.error(`[${this.symbol}] Monitor error for trade ${trade.id.slice(0, 8)}`, {
+          error: String(err),
         });
       }
     }
   }
 
   // ─── Private ─────────────────────────────────────────────────────────────
+
+  /** Persist HWM only when price reaches a new extreme — minimises DB writes. */
+  private async updateHWM(trade: TradeRecord, currentPrice: number): Promise<void> {
+    const updated = trade.direction === 'BUY'
+      ? Math.max(trade.highWaterMark, currentPrice)
+      : Math.min(trade.highWaterMark, currentPrice);
+
+    if (updated !== trade.highWaterMark) {
+      await this.tradeLogger.updateHighWaterMark(trade.id, updated);
+      trade.highWaterMark = updated;   // update local copy for this tick
+    }
+  }
+
+  private async closePosition(
+    trade: TradeRecord,
+    exitPrice: number,
+    reason: TradeRecord['closeReason']
+  ): Promise<void> {
+    const closeSide = trade.direction === 'BUY' ? 'SELL' : 'BUY';
+    await this.exchange.createMarketOrder(this.symbol, closeSide, trade.amount);
+
+    const closed = await this.tradeLogger.closeTrade(trade.id, exitPrice, reason);
+    if (!closed) return;
+
+    const tripped = this.circuitBreaker.registerPnl(closed.pnlUsdt ?? 0);
+    if (tripped) this.emit('circuit:trip', this.circuitBreaker.getState());
+
+    this.emit('trade:closed', closed);
+  }
 
   private async placeOrder(
     direction: 'BUY' | 'SELL',
@@ -161,13 +214,12 @@ export class ExecutionEngine extends EventEmitter {
   ): Promise<OrderResult> {
     const side   = direction.toLowerCase() as 'buy' | 'sell';
     const amount = sizing.amountBase;
-
-    const raw = await this.exchange.createMarketOrder(this.symbol, side, amount);
+    const raw    = await this.exchange.createMarketOrder(this.symbol, side, amount);
 
     const result: OrderResult = {
       orderId:   String(raw.id),
       symbol:    raw.symbol,
-      side:      side,
+      side,
       type:      'market',
       price:     (raw.average ?? raw.price ?? currentPrice) as number,
       amount:    (raw.amount ?? amount) as number,

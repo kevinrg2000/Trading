@@ -46,6 +46,13 @@ INSERT INTO thresholds (id, rsi_oversold, rsi_overbought, macd_confirm_required,
 VALUES (1, 30, 70, false, false, 0.55, EXTRACT(EPOCH FROM now()) * 1000)
 ON CONFLICT (id) DO NOTHING;
 
+-- ─── Migration: add high_water_mark (run if table already exists) ────────────
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS high_water_mark NUMERIC;
+
+-- Backfill existing open trades so the bot can resume trailing correctly
+UPDATE trades SET high_water_mark = entry_price
+WHERE high_water_mark IS NULL;
+
 -- ─── Row Level Security ───────────────────────────────────────────────────────
 -- The bot uses the service role key so RLS is bypassed automatically.
 -- Enable RLS anyway as a safety net for anon/user access.

@@ -39,8 +39,12 @@ const CONFIG = {
   tpPct:             Number(process.env['TP_PCT']              ?? 1.0),
   orderAmountUsdt:   Number(process.env['ORDER_AMOUNT_USDT']   ?? 10),
   minLiquidityDepth: Number(process.env['MIN_LIQUIDITY_DEPTH'] ?? 1),
-  maxOpenTrades:     Number(process.env['MAX_OPEN_TRADES']     ?? 3),
-  learningWindow:    Number(process.env['LEARNING_WINDOW']     ?? 15),
+  maxOpenTrades:          Number(process.env['MAX_OPEN_TRADES']          ?? 3),
+  breakevenTriggerPct:    Number(process.env['BREAKEVEN_TRIGGER_PCT']    ?? 0.3),
+  trailTriggerPct:        Number(process.env['TRAIL_TRIGGER_PCT']        ?? 0.5),
+  trailDistancePct:       Number(process.env['TRAIL_DISTANCE_PCT']       ?? 0.3),
+  earlyTpRsiThreshold:    Number(process.env['EARLY_TP_RSI_THRESHOLD']   ?? 72),
+  learningWindow:         Number(process.env['LEARNING_WINDOW']          ?? 15),
   winRateThreshold:  Number(process.env['WIN_RATE_THRESHOLD']  ?? 0.6),
   tickIntervalMs:    Number(process.env['TICK_INTERVAL_MS']    ?? 15_000),
   orderBookIntervalMs: 60_000,
@@ -162,10 +166,14 @@ class SymbolSession {
 
       const currentPrice = latest.close;
 
-      // 2. Monitor open positions for SL/TP
-      await this.executionEngine.monitorPositions(currentPrice);
+      // 2. Compute indicators once — reused by monitor and signal generator
+      const candles    = this.dataIngestor.getCandles();
+      const indicators = this.strategyManager.computeIndicators(candles);
 
-      // 3. Check liquidity
+      // 3. Monitor open positions (dynamic SL + early TP)
+      await this.executionEngine.monitorPositions(currentPrice, indicators);
+
+      // 4. Check liquidity
       if (orderBook.bidDepth < CONFIG.minLiquidityDepth) {
         logger.debug(`[${this.symbol}] Skipping — low liquidity`, {
           bidDepth: orderBook.bidDepth.toFixed(2),
@@ -173,13 +181,12 @@ class SymbolSession {
         return;
       }
 
-      // 4. Generate signal
-      const candles = this.dataIngestor.getCandles();
-      const signal  = await this.strategyManager.generateSignal(candles, orderBook);
+      // 5. Generate signal
+      const signal = await this.strategyManager.generateSignal(candles, orderBook);
 
       if (signal.direction === 'HOLD') return;
 
-      // 5. Fetch balance and open position
+      // 6. Fetch balance and open position
       const balance = await this.dataIngestor.fetchBalance();
       await this.executionEngine.openPosition(
         signal.direction as 'BUY' | 'SELL',
@@ -228,10 +235,14 @@ async function main(): Promise<void> {
 
   const circuitBreaker = new CircuitBreaker(initialBalance, CONFIG.maxDailyLossPct);
   const riskManager    = new RiskManager({
-    slPct:           CONFIG.slPct,
-    tpPct:           CONFIG.tpPct,
-    riskPerTradePct: CONFIG.riskPerTradePct,
-    orderAmountUsdt: CONFIG.orderAmountUsdt,
+    slPct:                CONFIG.slPct,
+    tpPct:                CONFIG.tpPct,
+    riskPerTradePct:      CONFIG.riskPerTradePct,
+    orderAmountUsdt:      CONFIG.orderAmountUsdt,
+    breakevenTriggerPct:  CONFIG.breakevenTriggerPct,
+    trailTriggerPct:      CONFIG.trailTriggerPct,
+    trailDistancePct:     CONFIG.trailDistancePct,
+    earlyTpRsiThreshold:  CONFIG.earlyTpRsiThreshold,
   });
 
   // Log current adaptive thresholds

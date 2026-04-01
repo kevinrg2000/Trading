@@ -53,8 +53,9 @@ interface TradeRow {
   pnl_usdt:     number | null;
   pnl_pct:      number | null;
   close_reason: string | null;
-  indicators:   Record<string, unknown>;
-  regime:       string;
+  indicators:       Record<string, unknown>;
+  regime:           string;
+  high_water_mark:  number | null;
 }
 
 interface ThresholdRow {
@@ -128,14 +129,15 @@ export class TradeLogger {
       pnl_usdt:     null,
       pnl_pct:      null,
       close_reason: null,
-      indicators:   trade.indicators as unknown as Record<string, unknown>,
-      regime:       trade.regime,
+      indicators:       trade.indicators as unknown as Record<string, unknown>,
+      regime:           trade.regime,
+      high_water_mark:  trade.entryPrice,   // initialise to entry price
     };
 
     const { error } = await this.db.from('trades').insert(row);
     if (error) throw new Error(`openTrade insert failed: ${error.message}`);
 
-    const record: TradeRecord = { ...trade, id, status: 'open' };
+    const record: TradeRecord = { ...trade, id, status: 'open', highWaterMark: trade.entryPrice };
 
     logger.info(`Trade OPENED [${id.slice(0, 8)}]`, {
       symbol:    record.symbol,
@@ -209,6 +211,30 @@ export class TradeLogger {
     );
 
     return closed;
+  }
+
+  /** Persist the high-water mark for a trade (only called when price makes a new extreme). */
+  async updateHighWaterMark(id: string, hwm: number): Promise<void> {
+    const { error } = await this.db
+      .from('trades')
+      .update({ high_water_mark: hwm })
+      .eq('id', id)
+      .eq('status', 'open');
+    if (error) throw new Error(`updateHighWaterMark failed: ${error.message}`);
+  }
+
+  /** Update the SL (and optionally TP) of an open trade in-place. */
+  async updateTradeSL(id: string, newSL: number, newTP?: number): Promise<void> {
+    const update: Record<string, number> = { sl_price: newSL };
+    if (newTP !== undefined) update['tp_price'] = newTP;
+
+    const { error } = await this.db
+      .from('trades')
+      .update(update)
+      .eq('id', id)
+      .eq('status', 'open');
+
+    if (error) throw new Error(`updateTradeSL failed: ${error.message}`);
   }
 
   async getOpenTrades(): Promise<TradeRecord[]> {
@@ -355,8 +381,9 @@ export class TradeLogger {
       pnlUsdt:     row.pnl_usdt ?? undefined,
       pnlPct:      row.pnl_pct ?? undefined,
       closeReason: row.close_reason as TradeRecord['closeReason'],
-      indicators:  row.indicators as unknown as TradeRecord['indicators'],
-      regime:      row.regime as TradeRecord['regime'],
+      indicators:     row.indicators as unknown as TradeRecord['indicators'],
+      regime:         row.regime as TradeRecord['regime'],
+      highWaterMark:  row.high_water_mark ?? row.entry_price,  // fallback for old rows
     };
   }
 }

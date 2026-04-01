@@ -71,6 +71,7 @@ export interface TradeRecord {
   closeReason?: CloseReason;
   indicators: IndicatorSnapshot;
   regime: MarketRegime;
+  highWaterMark: number;  // highest price for BUY / lowest for SELL since entry
 }
 
 // ─── Adaptive Thresholds (self-learning state) ──────────────────────────────
