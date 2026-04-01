@@ -91,7 +91,7 @@ export class DataIngestor {
     try {
       const bal = await this.exchange.fetchBalance();
       const quote = this.symbol.split('/')[1] ?? 'USDT';
-      return (bal.free[quote] as number | undefined) ?? 0;
+      return ((bal.free as unknown as Record<string, number | undefined>)[quote]) ?? 0;
     } catch (err) {
       logger.error('fetchBalance failed', { error: String(err) });
       return 0;
@@ -103,8 +103,8 @@ export class DataIngestor {
     try {
       const raw = await this.exchange.fetchOrderBook(this.symbol, depth);
 
-      const bids: OrderBookLevel[] = raw.bids.map(([price, amount]) => ({ price, amount }));
-      const asks: OrderBookLevel[] = raw.asks.map(([price, amount]) => ({ price, amount }));
+      const bids: OrderBookLevel[] = raw.bids.map(([price, amount]) => ({ price: (price as number) ?? 0, amount: (amount as number) ?? 0 }));
+      const asks: OrderBookLevel[] = raw.asks.map(([price, amount]) => ({ price: (price as number) ?? 0, amount: (amount as number) ?? 0 }));
 
       const bidDepth = bids.reduce((s, l) => s + l.amount, 0);
       const askDepth = asks.reduce((s, l) => s + l.amount, 0);
@@ -154,7 +154,7 @@ export class DataIngestor {
 
   private async watchOHLCV(): Promise<void> {
     const exchange = this.exchange as Exchange & {
-      watchOHLCV: (symbol: string, timeframe: string) => Promise<number[][]>;
+      watchOHLCV: (symbol: string, timeframe: string) => Promise<(number | undefined)[][]>;
     };
 
     while (this.running) {
@@ -192,8 +192,15 @@ export class DataIngestor {
     }
   }
 
-  private rawToCandle([timestamp, open, high, low, close, volume]: number[]): Candle {
-    return { timestamp, open, high, low, close, volume };
+  private rawToCandle(raw: (number | undefined)[]): Candle {
+    return {
+      timestamp: (raw[0] as number) ?? 0,
+      open:      (raw[1] as number) ?? 0,
+      high:      (raw[2] as number) ?? 0,
+      low:       (raw[3] as number) ?? 0,
+      close:     (raw[4] as number) ?? 0,
+      volume:    (raw[5] as number) ?? 0,
+    };
   }
 }
 
