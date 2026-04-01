@@ -1,19 +1,14 @@
 /**
  * ╔══════════════════════════════════════════════════════════════╗
  * ║                        BotWOW                               ║
- * ║         Scalping Bot with Self-Learning Thresholds          ║
+ * ║     Multi-Symbol Scalping Bot with Self-Learning            ║
  * ╚══════════════════════════════════════════════════════════════╝
  *
- * Main entry point. Wires up all modules and runs the trading loop.
- *
- * Flow per tick:
- *   1. DataIngestor  → get latest candles + order book snapshot
- *   2. StrategyManager → detect regime, compute indicators, emit signal
- *   3. RiskManager   → size position, compute SL/TP
- *   4. ExecutionEngine → place order if signal != HOLD
- *   5. ExecutionEngine → monitor open positions for SL/TP exit
- *   6. TradeLogger   → persist results + adapt thresholds
- *   7. CircuitBreaker → halt if daily loss limit breached
+ * Each symbol runs as an independent SymbolSession with its own
+ * DataIngestor and ExecutionEngine. All sessions share:
+ *   - TradeLogger  (single Supabase connection)
+ *   - CircuitBreaker (global daily PnL across all symbols)
+ *   - RiskManager  (stateless, safe to share)
  */
 
 import 'dotenv/config';
@@ -29,46 +24,188 @@ import { TradeRecord }     from './types';
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
-function requireEnv(key: string): string {
-  const val = process.env[key];
-  if (!val) throw new Error(`Missing required env var: ${key}`);
-  return val;
-}
-
 const CONFIG = {
   exchangeId:        process.env['EXCHANGE_ID']           ?? 'binance',
   apiKey:            process.env['API_KEY']               ?? '',
   apiSecret:         process.env['API_SECRET']            ?? '',
   sandbox:           process.env['SANDBOX_MODE']          !== 'false',
-  symbol:            process.env['SYMBOL']                ?? 'BTC/USDT',
+  // Comma-separated list: BTC/USDT,ETH/USDT,SOL/USDT
+  symbols:           (process.env['SYMBOLS'] ?? process.env['SYMBOL'] ?? 'BTC/USDT')
+                       .split(',').map(s => s.trim()).filter(Boolean),
   timeframe:         process.env['TIMEFRAME']             ?? '1m',
   maxDailyLossPct:   Number(process.env['MAX_DAILY_LOSS_PCT']  ?? 5),
   riskPerTradePct:   Number(process.env['RISK_PER_TRADE_PCT']  ?? 1),
   slPct:             Number(process.env['SL_PCT']              ?? 0.5),
   tpPct:             Number(process.env['TP_PCT']              ?? 1.0),
-  orderAmountUsdt:   Number(process.env['ORDER_AMOUNT_USDT']   ?? 20),
-  minLiquidityDepth: Number(process.env['MIN_LIQUIDITY_DEPTH'] ?? 5000),
-  learningWindow:    Number(process.env['LEARNING_WINDOW']     ?? 10),
+  orderAmountUsdt:   Number(process.env['ORDER_AMOUNT_USDT']   ?? 10),
+  minLiquidityDepth: Number(process.env['MIN_LIQUIDITY_DEPTH'] ?? 1),
+  maxOpenTrades:     Number(process.env['MAX_OPEN_TRADES']     ?? 3),
+  learningWindow:    Number(process.env['LEARNING_WINDOW']     ?? 15),
   winRateThreshold:  Number(process.env['WIN_RATE_THRESHOLD']  ?? 0.6),
-
-  // How often the main loop runs (ms) — should align with your timeframe
-  tickIntervalMs:    15_000,  // 15 seconds for scalping
-
-  // How often to refresh the order book snapshot
-  orderBookIntervalMs: 60_000, // 1 minute
+  tickIntervalMs:    Number(process.env['TICK_INTERVAL_MS']    ?? 15_000),
+  orderBookIntervalMs: 60_000,
 };
 
-// ─── Bootstrap ───────────────────────────────────────────────────────────────
+// ─── SymbolSession ────────────────────────────────────────────────────────────
+
+/**
+ * Encapsulates one symbol's trading loop.
+ * Multiple sessions run concurrently, sharing TradeLogger and CircuitBreaker.
+ */
+class SymbolSession {
+  readonly symbol: string;
+  private dataIngestor: DataIngestor;
+  private strategyManager: StrategyManager;
+  private executionEngine: ExecutionEngine;
+  private intervalHandle: ReturnType<typeof setInterval> | null = null;
+  private lastOrderBookRefresh = 0;
+  private readonly circuitBreaker: CircuitBreaker;
+  private readonly tradeLogger: TradeLogger;
+
+  constructor(
+    symbol: string,
+    tradeLogger: TradeLogger,
+    circuitBreaker: CircuitBreaker,
+    riskManager: RiskManager
+  ) {
+    this.symbol         = symbol;
+    this.tradeLogger    = tradeLogger;
+    this.circuitBreaker = circuitBreaker;
+
+    this.dataIngestor = new DataIngestor(
+      CONFIG.exchangeId,
+      CONFIG.apiKey,
+      CONFIG.apiSecret,
+      symbol,
+      CONFIG.timeframe,
+      CONFIG.sandbox
+    );
+
+    this.strategyManager = new StrategyManager(tradeLogger);
+
+    this.executionEngine = new ExecutionEngine(
+      this.dataIngestor.getExchange(),
+      riskManager,
+      tradeLogger,
+      circuitBreaker,
+      symbol,
+      CONFIG.maxOpenTrades
+    );
+
+    this.executionEngine.on('trade:opened', (trade: TradeRecord) => {
+      logger.info(`📈 [${symbol}] Trade opened [${trade.id.slice(0, 8)}]`, {
+        direction: trade.direction,
+        entry:     trade.entryPrice.toFixed(4),
+        sl:        trade.slPrice.toFixed(4),
+        tp:        trade.tpPrice.toFixed(4),
+      });
+    });
+
+    this.executionEngine.on('trade:closed', (trade: TradeRecord) => {
+      const emoji = (trade.pnlUsdt ?? 0) >= 0 ? '✅' : '❌';
+      logger.info(`${emoji} [${symbol}] Trade closed [${trade.id.slice(0, 8)}]`, {
+        reason: trade.closeReason,
+        pnl:    `${(trade.pnlUsdt ?? 0).toFixed(4)} USDT`,
+        pnlPct: `${(trade.pnlPct  ?? 0).toFixed(3)}%`,
+      });
+    });
+
+    this.executionEngine.on('circuit:trip', () => {
+      logger.error('🔴 Circuit breaker tripped — all sessions will halt');
+    });
+  }
+
+  async start(): Promise<void> {
+    await this.dataIngestor.start();
+
+    const book   = await this.dataIngestor.snapshotOrderBook();
+    const regime = this.strategyManager.detectRegime(book);
+    this.lastOrderBookRefresh = Date.now();
+
+    logger.info(`[${this.symbol}] Session ready — regime: ${regime.toUpperCase()}`, {
+      bidDepth: book.bidDepth.toFixed(2),
+      askDepth: book.askDepth.toFixed(2),
+    });
+
+    // Stagger start by a few seconds per symbol to avoid simultaneous polls
+    const index = CONFIG.symbols.indexOf(this.symbol);
+    await sleep(index * 3_000);
+
+    await this.tick();
+    this.intervalHandle = setInterval(() => { void this.tick(); }, CONFIG.tickIntervalMs);
+  }
+
+  async stop(): Promise<void> {
+    if (this.intervalHandle) clearInterval(this.intervalHandle);
+    await this.dataIngestor.stop();
+    logger.info(`[${this.symbol}] Session stopped`);
+  }
+
+  // ─── Tick ─────────────────────────────────────────────────────────────────
+
+  private async tick(): Promise<void> {
+    if (this.circuitBreaker.isTriggered()) return;
+
+    try {
+      // 1. Refresh order book periodically
+      if (Date.now() - this.lastOrderBookRefresh >= CONFIG.orderBookIntervalMs) {
+        await this.dataIngestor.snapshotOrderBook();
+        this.lastOrderBookRefresh = Date.now();
+      }
+
+      const orderBook = this.dataIngestor.getLatestOrderBook();
+      const latest    = this.dataIngestor.getLatestCandle();
+      if (!orderBook || !latest) {
+        logger.debug(`[${this.symbol}] Waiting for market data...`);
+        return;
+      }
+
+      const currentPrice = latest.close;
+
+      // 2. Monitor open positions for SL/TP
+      await this.executionEngine.monitorPositions(currentPrice);
+
+      // 3. Check liquidity
+      if (orderBook.bidDepth < CONFIG.minLiquidityDepth) {
+        logger.debug(`[${this.symbol}] Skipping — low liquidity`, {
+          bidDepth: orderBook.bidDepth.toFixed(2),
+        });
+        return;
+      }
+
+      // 4. Generate signal
+      const candles = this.dataIngestor.getCandles();
+      const signal  = await this.strategyManager.generateSignal(candles, orderBook);
+
+      if (signal.direction === 'HOLD') return;
+
+      // 5. Fetch balance and open position
+      const balance = await this.dataIngestor.fetchBalance();
+      await this.executionEngine.openPosition(
+        signal.direction as 'BUY' | 'SELL',
+        balance,
+        currentPrice,
+        signal.indicators,
+        signal.regime
+      );
+    } catch (err) {
+      logger.error(`[${this.symbol}] Tick error`, { error: String(err) });
+    }
+  }
+}
+
+// ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  logger.info('━━━ BotWOW starting ━━━', {
-    exchange:  CONFIG.exchangeId,
-    symbol:    CONFIG.symbol,
-    timeframe: CONFIG.timeframe,
-    sandbox:   CONFIG.sandbox,
+  logger.info('━━━ BotWOW starting (multi-symbol) ━━━', {
+    exchange:      CONFIG.exchangeId,
+    symbols:       CONFIG.symbols,
+    timeframe:     CONFIG.timeframe,
+    maxOpenTrades: CONFIG.maxOpenTrades,
+    sandbox:       CONFIG.sandbox,
   });
 
-  // ── Module init ──────────────────────────────────────────────────────────
+  // ── Shared modules ────────────────────────────────────────────────────────
 
   const tradeLogger = new TradeLogger(
     process.env['SUPABASE_URL']         ?? '',
@@ -78,187 +215,61 @@ async function main(): Promise<void> {
   );
   await tradeLogger.init();
 
-  const dataIngestor = new DataIngestor(
-    CONFIG.exchangeId,
-    CONFIG.apiKey,
-    CONFIG.apiSecret,
-    CONFIG.symbol,
-    CONFIG.timeframe,
-    CONFIG.sandbox
+  // Use a temporary DataIngestor just to fetch the initial balance
+  const bootstrapIngestor = new DataIngestor(
+    CONFIG.exchangeId, CONFIG.apiKey, CONFIG.apiSecret,
+    CONFIG.symbols[0]!, CONFIG.timeframe, CONFIG.sandbox
   );
+  await bootstrapIngestor.start();
+  const initialBalance = await bootstrapIngestor.fetchBalance();
+  await bootstrapIngestor.stop();
 
-  await dataIngestor.start();
-
-  // Fetch initial balance for circuit breaker baseline
-  const initialBalance = await dataIngestor.fetchBalance();
   logger.info(`Initial balance: ${initialBalance.toFixed(2)} USDT`);
 
   const circuitBreaker = new CircuitBreaker(initialBalance, CONFIG.maxDailyLossPct);
-
-  const riskManager = new RiskManager({
+  const riskManager    = new RiskManager({
     slPct:           CONFIG.slPct,
     tpPct:           CONFIG.tpPct,
     riskPerTradePct: CONFIG.riskPerTradePct,
     orderAmountUsdt: CONFIG.orderAmountUsdt,
   });
 
-  const strategyManager = new StrategyManager(tradeLogger);
-
-  const executionEngine = new ExecutionEngine(
-    dataIngestor.getExchange(),
-    riskManager,
-    tradeLogger,
-    circuitBreaker,
-    CONFIG.symbol
-  );
-
-  // ── Event listeners ──────────────────────────────────────────────────────
-
-  executionEngine.on('trade:opened', (trade: TradeRecord) => {
-    logger.info(`📈 Trade opened [${trade.id.slice(0, 8)}]`, {
-      direction: trade.direction,
-      entry:     trade.entryPrice.toFixed(4),
-      sl:        trade.slPrice.toFixed(4),
-      tp:        trade.tpPrice.toFixed(4),
-    });
-  });
-
-  executionEngine.on('trade:closed', (trade: TradeRecord) => {
-    const emoji = (trade.pnlUsdt ?? 0) >= 0 ? '✅' : '❌';
-    logger.info(`${emoji} Trade closed [${trade.id.slice(0, 8)}]`, {
-      reason:  trade.closeReason,
-      pnl:     `${(trade.pnlUsdt ?? 0).toFixed(4)} USDT`,
-      pnlPct:  `${(trade.pnlPct  ?? 0).toFixed(3)}%`,
-    });
-  });
-
-  executionEngine.on('circuit:trip', () => {
-    logger.error('🔴 Circuit breaker tripped — stopping bot');
-    gracefulShutdown(dataIngestor, tradeLogger, 1);
-  });
-
-  // ── Pre-session order book snapshot ──────────────────────────────────────
-
-  logger.info('Taking pre-session order book snapshot...');
-  const initialBook = await dataIngestor.snapshotOrderBook();
-  const initialRegime = strategyManager.detectRegime(initialBook);
-
-  logger.info(`Session regime detected: ${initialRegime.toUpperCase()}`, {
-    bidDepth: initialBook.bidDepth.toFixed(2),
-    askDepth: initialBook.askDepth.toFixed(2),
-  });
-
-  // Warn if liquidity is below minimum threshold
-  if (initialBook.bidDepth < CONFIG.minLiquidityDepth) {
-    logger.warn('Low bid liquidity detected — consider switching pairs', {
-      bidDepth:  initialBook.bidDepth.toFixed(2),
-      threshold: CONFIG.minLiquidityDepth,
-    });
-  }
-
-  // ── Load and log current adaptive thresholds ─────────────────────────────
-
+  // Log current adaptive thresholds
   const thresholds = await tradeLogger.loadThresholds();
   logger.info('Adaptive thresholds loaded', {
-    rsiOversold:  thresholds.rsiOversold,
+    rsiOversold:   thresholds.rsiOversold,
     rsiOverbought: thresholds.rsiOverbought,
     minConfidence: thresholds.minConfidence.toFixed(2),
     macdRequired:  thresholds.macdConfirmRequired,
-    lastUpdated:   new Date(thresholds.updatedAt).toISOString(),
   });
 
-  // ── Order book refresh interval ───────────────────────────────────────────
+  // ── Launch one session per symbol ─────────────────────────────────────────
 
-  let lastOrderBookRefresh = Date.now();
+  const sessions = CONFIG.symbols.map(symbol =>
+    new SymbolSession(symbol, tradeLogger, circuitBreaker, riskManager)
+  );
 
-  // ── Main trading loop ─────────────────────────────────────────────────────
+  // Start all sessions in parallel
+  await Promise.all(sessions.map(s => s.start()));
 
-  logger.info(`Main loop started — tick every ${CONFIG.tickIntervalMs / 1000}s`);
+  logger.info(`${sessions.length} session(s) running — tick every ${CONFIG.tickIntervalMs / 1000}s per symbol`);
 
-  const tick = async (): Promise<void> => {
-    if (circuitBreaker.isTriggered()) return;
+  // ── Graceful shutdown ─────────────────────────────────────────────────────
 
-    try {
-      // 1. Refresh order book periodically
-      if (Date.now() - lastOrderBookRefresh >= CONFIG.orderBookIntervalMs) {
-        await dataIngestor.snapshotOrderBook();
-        lastOrderBookRefresh = Date.now();
-      }
-
-      const orderBook = dataIngestor.getLatestOrderBook();
-      if (!orderBook) {
-        logger.debug('Waiting for order book data...');
-        return;
-      }
-
-      // 2. Get latest candles
-      const candles = dataIngestor.getCandles();
-      const latestCandle = dataIngestor.getLatestCandle();
-      if (!latestCandle) {
-        logger.debug('Waiting for candle data...');
-        return;
-      }
-
-      const currentPrice = latestCandle.close;
-
-      // 3. Monitor existing positions for SL/TP
-      await executionEngine.monitorPositions(currentPrice);
-
-      // 4. Generate signal (only if no open position)
-      const openTrades = await tradeLogger.getOpenTrades();
-      if (openTrades.length === 0) {
-        const signal = await strategyManager.generateSignal(candles, orderBook);
-
-        if (signal.direction !== 'HOLD') {
-          // 5. Check liquidity before entering
-          if (orderBook.bidDepth < CONFIG.minLiquidityDepth) {
-            logger.debug('Skipping trade — insufficient liquidity', {
-              bidDepth:  orderBook.bidDepth.toFixed(2),
-              threshold: CONFIG.minLiquidityDepth,
-            });
-            return;
-          }
-
-          // 6. Fetch current balance
-          const balance = await dataIngestor.fetchBalance();
-
-          // 7. Open position
-          await executionEngine.openPosition(
-            signal.direction as 'BUY' | 'SELL',
-            balance,
-            currentPrice,
-            signal.indicators,
-            signal.regime
-          );
-        }
-      }
-    } catch (err) {
-      logger.error('Tick error', { error: String(err) });
-    }
+  const shutdown = async (code: number) => {
+    logger.info('Shutting down all sessions...');
+    await Promise.all(sessions.map(s => s.stop()));
+    logger.info('Shutdown complete');
+    process.exit(code);
   };
 
-  // Run first tick immediately, then on interval
-  await tick();
-  const intervalHandle = setInterval(tick, CONFIG.tickIntervalMs);
-
-  // ── Graceful shutdown ────────────────────────────────────────────────────
-
-  process.on('SIGINT',  () => { clearInterval(intervalHandle); gracefulShutdown(dataIngestor, tradeLogger, 0); });
-  process.on('SIGTERM', () => { clearInterval(intervalHandle); gracefulShutdown(dataIngestor, tradeLogger, 0); });
+  process.on('SIGINT',  () => { void shutdown(0); });
+  process.on('SIGTERM', () => { void shutdown(0); });
 }
 
-async function gracefulShutdown(
-  dataIngestor: DataIngestor,
-  _tradeLogger: TradeLogger,
-  exitCode: number
-): Promise<void> {
-  logger.info('Shutting down BotWOW...');
-  await dataIngestor.stop();
-  logger.info('Shutdown complete');
-  process.exit(exitCode);
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms));
 }
-
-// ─── Run ─────────────────────────────────────────────────────────────────────
 
 main().catch(err => {
   logger.error('Fatal error in main()', { error: String(err) });

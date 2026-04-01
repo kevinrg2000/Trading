@@ -4,6 +4,7 @@
  * Responsibilities:
  *   - Place market / limit orders with balance validation
  *   - Monitor open positions every tick and close at SL/TP
+ *   - Enforce global maxOpenTrades across all symbols
  *   - Emit events consumed by the main loop
  */
 
@@ -30,6 +31,7 @@ export class ExecutionEngine extends EventEmitter {
   private riskManager: RiskManager;
   private tradeLogger: TradeLogger;
   private circuitBreaker: CircuitBreaker;
+  private readonly maxOpenTrades: number;
   readonly symbol: string;
 
   constructor(
@@ -37,7 +39,8 @@ export class ExecutionEngine extends EventEmitter {
     riskManager: RiskManager,
     tradeLogger: TradeLogger,
     circuitBreaker: CircuitBreaker,
-    symbol: string
+    symbol: string,
+    maxOpenTrades = 3
   ) {
     super();
     this.exchange       = exchange;
@@ -45,6 +48,7 @@ export class ExecutionEngine extends EventEmitter {
     this.tradeLogger    = tradeLogger;
     this.circuitBreaker = circuitBreaker;
     this.symbol         = symbol;
+    this.maxOpenTrades  = maxOpenTrades;
   }
 
   // ─── Order Entry ──────────────────────────────────────────────────────────
@@ -58,17 +62,25 @@ export class ExecutionEngine extends EventEmitter {
   ): Promise<TradeRecord | null> {
     // Guard: circuit breaker
     if (this.circuitBreaker.isTriggered()) {
-      logger.warn('ExecutionEngine: circuit breaker is active — trade blocked');
+      logger.warn(`[${this.symbol}] Circuit breaker active — trade blocked`);
       return null;
     }
 
     // Guard: balance
     if (!this.riskManager.hasSufficientBalance(balance)) return null;
 
-    // Guard: no duplicate open position for same symbol
-    const open = (await this.tradeLogger.getOpenTrades()).filter(t => t.symbol === this.symbol);
-    if (open.length > 0) {
-      logger.debug('Already have an open position — skipping new entry', { count: open.length });
+    const allOpen = await this.tradeLogger.getOpenTrades();
+
+    // Guard: global max open trades across all symbols
+    if (allOpen.length >= this.maxOpenTrades) {
+      logger.debug(`[${this.symbol}] Max open trades reached (${allOpen.length}/${this.maxOpenTrades})`);
+      return null;
+    }
+
+    // Guard: one position per symbol at a time
+    const symbolOpen = allOpen.filter(t => t.symbol === this.symbol);
+    if (symbolOpen.length > 0) {
+      logger.debug(`[${this.symbol}] Already have an open position — skipping`);
       return null;
     }
 
@@ -95,7 +107,7 @@ export class ExecutionEngine extends EventEmitter {
       this.emit('trade:opened', record);
       return record;
     } catch (err) {
-      logger.error('ExecutionEngine: openPosition failed', { error: String(err), direction });
+      logger.error(`[${this.symbol}] openPosition failed`, { error: String(err), direction });
       return null;
     }
   }
@@ -103,12 +115,14 @@ export class ExecutionEngine extends EventEmitter {
   // ─── SL/TP Monitor ───────────────────────────────────────────────────────
 
   /**
-   * Call this on every price tick to check if any open trade should be closed.
+   * Call this on every price tick to check if any open trade for THIS symbol
+   * should be closed.
    */
   async monitorPositions(currentPrice: number): Promise<void> {
-    const openTrades = await this.tradeLogger.getOpenTrades();
+    const allOpen    = await this.tradeLogger.getOpenTrades();
+    const myTrades   = allOpen.filter(t => t.symbol === this.symbol);
 
-    for (const trade of openTrades) {
+    for (const trade of myTrades) {
       const exitReason = this.riskManager.checkExit(
         trade.direction,
         currentPrice,
@@ -119,22 +133,18 @@ export class ExecutionEngine extends EventEmitter {
       if (!exitReason) continue;
 
       try {
-        // Place a closing market order
         const closeSide = trade.direction === 'BUY' ? 'SELL' : 'BUY';
         await this.exchange.createMarketOrder(this.symbol, closeSide, trade.amount);
 
         const closed = await this.tradeLogger.closeTrade(trade.id, currentPrice, exitReason);
         if (!closed) continue;
 
-        // Register PnL with circuit breaker
         const tripped = this.circuitBreaker.registerPnl(closed.pnlUsdt ?? 0);
-        if (tripped) {
-          this.emit('circuit:trip', this.circuitBreaker.getState());
-        }
+        if (tripped) this.emit('circuit:trip', this.circuitBreaker.getState());
 
         this.emit('trade:closed', closed);
       } catch (err) {
-        logger.error('ExecutionEngine: failed to close position', {
+        logger.error(`[${this.symbol}] Failed to close position`, {
           tradeId: trade.id,
           error:   String(err),
         });
@@ -152,8 +162,6 @@ export class ExecutionEngine extends EventEmitter {
     const side   = direction.toLowerCase() as 'buy' | 'sell';
     const amount = sizing.amountBase;
 
-    // For scalping we use market orders for immediate fill.
-    // Switch to limit orders if you want to reduce slippage on liquid pairs.
     const raw = await this.exchange.createMarketOrder(this.symbol, side, amount);
 
     const result: OrderResult = {
@@ -168,7 +176,7 @@ export class ExecutionEngine extends EventEmitter {
       timestamp: (raw.timestamp ?? Date.now()) as number,
     };
 
-    logger.info(`Order placed — ${direction} ${amount.toFixed(6)} ${this.symbol}`, {
+    logger.info(`[${this.symbol}] Order placed — ${direction} ${amount.toFixed(6)}`, {
       orderId: result.orderId,
       price:   result.price.toFixed(4),
       cost:    result.cost.toFixed(2) + ' USDT',
