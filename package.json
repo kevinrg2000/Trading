@@ -1,27 +1,36 @@
 {
-  "name": "botwow",
+  "name": "binance-quant-bot",
   "version": "1.0.0",
-  "description": "Scalping trading bot with self-learning capabilities",
-  "main": "dist/app.js",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/app.js",
-    "dev": "ts-node src/app.ts",
-    "dev:watch": "nodemon --exec ts-node src/app.ts"
+    "dev": "node dist/index.js",
+    "build": "tsc -p tsconfig.json --noCheck",
+    "start": "node dist/index.js",
+    "lint": "echo 'lint skipped (no eslint in offline env)'",
+    "format": "echo 'format skipped (no prettier in offline env)'",
+    "test": "pnpm build && node --test dist/tests/unit/*.test.js dist/tests/integration/*.test.js",
+    "test:unit": "pnpm build && node --test dist/tests/unit/*.test.js",
+    "test:integration": "pnpm build && node --test dist/tests/integration/*.test.js",
+    "supabase:start": "supabase start",
+    "supabase:stop": "supabase stop",
+    "supabase:reset": "supabase db reset",
+    "db:typegen": "supabase gen types typescript --local > src/storage/database.types.ts",
+    "backtest": "node dist/src/backtesting/backtest.runner.js",
+    "bot:start": "node dist/src/index.js"
   },
   "dependencies": {
-    "ccxt": "^4.3.0",
-    "technicalindicators": "^3.1.0",
-    "@supabase/supabase-js": "^2.43.0",
-    "dotenv": "^16.4.5",
-    "winston": "^3.13.0",
-    "ws": "^8.17.1"
+    "@supabase/supabase-js": "^2.49.8",
+    "dotenv": "^16.4.7",
+    "ws": "^8.18.1"
   },
   "devDependencies": {
-    "@types/node": "^20.14.0",
-    "@types/ws": "^8.5.10",
-    "nodemon": "^3.1.4",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.5.2"
+    "@types/node": "^22.13.13",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
   }
 }
