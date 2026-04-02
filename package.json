@@ -7,13 +7,15 @@
     "build": "tsc",
     "start": "node dist/app.js",
     "dev": "ts-node src/app.ts",
-    "dev:watch": "nodemon --exec ts-node src/app.ts"
+    "dev:watch": "nodemon --exec ts-node src/app.ts",
+    "reset": "ts-node scripts/reset.ts"
   },
   "dependencies": {
     "ccxt": "^4.3.0",
     "technicalindicators": "^3.1.0",
     "@supabase/supabase-js": "^2.43.0",
     "dotenv": "^16.4.5",
+    "ollama": "^0.5.0",
     "winston": "^3.13.0",
     "ws": "^8.17.1"
   },

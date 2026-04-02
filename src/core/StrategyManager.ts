@@ -6,12 +6,13 @@
  *   • MACD — trend direction & momentum shift
  *   • Bollinger Bands — volatility & mean-reversion
  *
- * Market Regime Detection (via order book):
- *   • trend  → bid/ask imbalance > threshold (directional pressure)
- *   • range  → balanced depth, use BB bounce strategy
+ * Advanced analysis (MarketAnalyzer):
+ *   • VWAP  — institutional price benchmark + deviation bands
+ *   • Market Profile — POC, VAH/VAL, HVN/LVN zones
+ *   • Order Flow — buy/sell delta, cumulative delta divergence
  *
- * Adaptive thresholds are loaded from TradeLogger on every evaluation,
- * so the self-learning loop is always reflected without restarting.
+ * The base signal confidence is adjusted ±15% based on how aligned
+ * the advanced analysis is with the signal direction.
  */
 
 import {
@@ -27,22 +28,22 @@ import {
   TradeSignal,
   MarketRegime,
   AdaptiveThresholds,
-  SignalDirection,
+  AdvancedAnalysis,
 } from '../types';
 import { TradeLogger } from '../learning/TradeLogger';
+import { MarketAnalyzer } from './MarketAnalyzer';
 import { logger } from '../utils/Logger';
 
-// Minimum candles needed to compute all indicators reliably
 const MIN_CANDLES = 50;
-
-// Order book imbalance ratio to classify as trending
 const TREND_IMBALANCE_RATIO = 1.35;
 
 export class StrategyManager {
   private tradeLogger: TradeLogger;
+  private marketAnalyzer: MarketAnalyzer;
 
   constructor(tradeLogger: TradeLogger) {
-    this.tradeLogger = tradeLogger;
+    this.tradeLogger    = tradeLogger;
+    this.marketAnalyzer = new MarketAnalyzer();
   }
 
   // ─── Market Regime ────────────────────────────────────────────────────────
@@ -141,20 +142,94 @@ export class StrategyManager {
       return this.holdSignal('Insufficient data', regime, thresholds);
     }
 
-    const signal = regime === 'range'
+    // Base signal from technical indicators
+    const base = regime === 'range'
       ? this.rangeSignal(snap, thresholds)
       : this.trendSignal(snap, thresholds);
 
+    if (base.direction === 'HOLD') {
+      return { ...base, indicators: snap, regime };
+    }
+
+    // Advanced market analysis — adjust confidence based on structural confluence
+    const advanced = this.marketAnalyzer.analyze(candles);
+    const adjusted = advanced
+      ? this.applyAdvancedFilter(base, advanced, regime)
+      : base;
+
+    // Block trade if LVN (unpredictable fast move)
+    if (advanced?.profile.inLVN) {
+      logger.debug('Signal blocked — price in Low Volume Node (fast move risk)');
+      return this.holdSignal('LVN zone — skip', regime, thresholds);
+    }
+
+    // Block if price is overextended beyond VWAP band 2 in signal direction
+    if (advanced) {
+      const { distancePct } = advanced.vwap;
+      if (base.direction === 'BUY'  && distancePct >  2.5) {
+        return this.holdSignal('Price overextended above VWAP band 2', regime, thresholds);
+      }
+      if (base.direction === 'SELL' && distancePct < -2.5) {
+        return this.holdSignal('Price overextended below VWAP band 2', regime, thresholds);
+      }
+    }
+
     logger.debug('Signal generated', {
-      direction:  signal.direction,
-      confidence: signal.confidence.toFixed(2),
-      reason:     signal.reason,
-      rsi:        snap.rsi.toFixed(2),
-      macdHist:   snap.macdHistogram.toFixed(6),
+      direction:      adjusted.direction,
+      confidence:     adjusted.confidence.toFixed(2),
+      reason:         adjusted.reason,
+      rsi:            snap.rsi.toFixed(2),
+      macdHist:       snap.macdHistogram.toFixed(6),
       regime,
+      structureBias:  advanced?.structureBias ?? 'n/a',
+      vwapDist:       advanced ? advanced.vwap.distancePct.toFixed(2) + '%' : 'n/a',
+      priceZone:      advanced?.profile.priceZone ?? 'n/a',
+      cdTrend:        advanced?.orderFlow.cdTrend ?? 'n/a',
+      divergence:     advanced?.orderFlow.divergence ?? false,
     });
 
-    return { ...signal, indicators: snap, regime };
+    return { ...adjusted, indicators: snap, regime };
+  }
+
+  /**
+   * Adjusts confidence based on structural alignment:
+   *   - Each advanced layer (VWAP, profile, order flow) adds ±5% to confidence
+   *   - Divergence in order flow applies a -10% penalty
+   */
+  private applyAdvancedFilter(
+    signal: Pick<TradeSignal, 'direction' | 'reason' | 'confidence'>,
+    advanced: AdvancedAnalysis,
+    regime: MarketRegime
+  ): Pick<TradeSignal, 'direction' | 'reason' | 'confidence'> {
+    let delta = 0;
+    const isBuy = signal.direction === 'BUY';
+    const { vwap, profile, orderFlow } = advanced;
+
+    // VWAP alignment
+    if (isBuy  && vwap.distancePct > 0)   delta += 0.05;
+    if (!isBuy && vwap.distancePct < 0)   delta += 0.05;
+    if (isBuy  && vwap.distancePct < 0)   delta -= 0.05;
+    if (!isBuy && vwap.distancePct > 0)   delta -= 0.05;
+
+    // Market profile alignment
+    if (isBuy  && profile.priceZone === 'above_vah') delta += 0.05;
+    if (!isBuy && profile.priceZone === 'below_val') delta += 0.05;
+    if (isBuy  && profile.priceZone === 'below_val') delta -= 0.05;
+    if (!isBuy && profile.priceZone === 'above_vah') delta -= 0.05;
+
+    // Order flow alignment
+    if (isBuy  && orderFlow.cdTrend === 'rising'  && !orderFlow.divergence) delta += 0.05;
+    if (!isBuy && orderFlow.cdTrend === 'falling' && !orderFlow.divergence) delta += 0.05;
+    if (orderFlow.divergence)                                                delta -= 0.10;
+
+    const newConfidence = Math.max(0, Math.min(1, signal.confidence + delta));
+    const confluenceTag = delta > 0 ? ' [+confluence]' : delta < 0 ? ' [-confluence]' : '';
+
+    return {
+      ...signal,
+      confidence: newConfidence,
+      reason: signal.reason + confluenceTag,
+    };
   }
 
   // ─── Trend Strategy ───────────────────────────────────────────────────────

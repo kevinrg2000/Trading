@@ -26,6 +26,7 @@ export class ExecutionEngine extends EventEmitter {
   private tradeLogger: TradeLogger;
   private circuitBreaker: CircuitBreaker;
   private readonly maxOpenTrades: number;
+  private readonly maxOpenTradesPerSymbol: number;
   readonly symbol: string;
 
   // HWM is now persisted in Supabase — no in-memory Map needed
@@ -36,15 +37,17 @@ export class ExecutionEngine extends EventEmitter {
     tradeLogger: TradeLogger,
     circuitBreaker: CircuitBreaker,
     symbol: string,
-    maxOpenTrades = 3
+    maxOpenTrades = 3,
+    maxOpenTradesPerSymbol = 2
   ) {
     super();
-    this.exchange       = exchange;
-    this.riskManager    = riskManager;
-    this.tradeLogger    = tradeLogger;
-    this.circuitBreaker = circuitBreaker;
-    this.symbol         = symbol;
-    this.maxOpenTrades  = maxOpenTrades;
+    this.exchange                = exchange;
+    this.riskManager             = riskManager;
+    this.tradeLogger             = tradeLogger;
+    this.circuitBreaker          = circuitBreaker;
+    this.symbol                  = symbol;
+    this.maxOpenTrades           = maxOpenTrades;
+    this.maxOpenTradesPerSymbol  = maxOpenTradesPerSymbol;
   }
 
   // ─── Order Entry ──────────────────────────────────────────────────────────
@@ -65,11 +68,12 @@ export class ExecutionEngine extends EventEmitter {
     const allOpen = await this.tradeLogger.getOpenTrades();
 
     if (allOpen.length >= this.maxOpenTrades) {
-      logger.debug(`[${this.symbol}] Max open trades reached (${allOpen.length}/${this.maxOpenTrades})`);
+      logger.debug(`[${this.symbol}] Global max reached (${allOpen.length}/${this.maxOpenTrades})`);
       return null;
     }
-    if (allOpen.some(t => t.symbol === this.symbol)) {
-      logger.debug(`[${this.symbol}] Already have an open position — skipping`);
+    const symbolOpen = allOpen.filter(t => t.symbol === this.symbol).length;
+    if (symbolOpen >= this.maxOpenTradesPerSymbol) {
+      logger.debug(`[${this.symbol}] Symbol max reached (${symbolOpen}/${this.maxOpenTradesPerSymbol})`);
       return null;
     }
 
@@ -170,6 +174,31 @@ export class ExecutionEngine extends EventEmitter {
         }
       } catch (err) {
         logger.error(`[${this.symbol}] Monitor error for trade ${trade.id.slice(0, 8)}`, {
+          error: String(err),
+        });
+      }
+    }
+  }
+
+  // ─── Brain-triggered emergency exit ──────────────────────────────────────
+
+  /**
+   * Called when Brain emits EMERGENCY_CLOSE.
+   * Closes every open position for this symbol immediately at market price.
+   */
+  async emergencyCloseAll(currentPrice: number): Promise<void> {
+    const allOpen  = await this.tradeLogger.getOpenTrades();
+    const myTrades = allOpen.filter(t => t.symbol === this.symbol);
+
+    if (myTrades.length === 0) return;
+
+    logger.warn(`[${this.symbol}] Brain EMERGENCY_CLOSE — closing ${myTrades.length} position(s)`);
+
+    for (const trade of myTrades) {
+      try {
+        await this.closePosition(trade, currentPrice, 'brain_reversal');
+      } catch (err) {
+        logger.error(`[${this.symbol}] emergencyCloseAll failed for trade ${trade.id.slice(0, 8)}`, {
           error: String(err),
         });
       }
