@@ -1,0 +1,25 @@
+alter table profiles enable row level security;
+alter table bots enable row level security;
+alter table bot_runs enable row level security;
+alter table exchange_connections enable row level security;
+alter table watched_symbols enable row level security;
+alter table klines enable row level security;
+alter table trades_stream enable row level security;
+alter table orderbook_snapshots enable row level security;
+alter table sentiment_signals enable row level security;
+alter table onchain_signals enable row level security;
+alter table strategy_configs enable row level security;
+alter table strategy_allocations enable row level security;
+alter table positions enable row level security;
+alter table orders enable row level security;
+alter table fills enable row level security;
+alter table risk_events enable row level security;
+alter table bot_events enable row level security;
+alter table backtest_runs enable row level security;
+alter table backtest_results enable row level security;
+alter table backtest_trades enable row level security;
+alter table daily_performance enable row level security;
+alter table system_logs enable row level security;
+
+create policy "read own bots" on bots for select using (auth.uid() is not null);
+create policy "no anon writes" on bots for all using (auth.role() = 'service_role') with check (auth.role() = 'service_role');

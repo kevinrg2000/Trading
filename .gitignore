@@ -1,19 +1,5 @@
-# Environment — NEVER commit real credentials
+node_modules
+dist
 .env
-.env.local
-.env.*.local
-
-# Build output
-dist/
-node_modules/
-
-# Logs
-logs/
-*.log
-
-# Data
-data/
-
-# OS
-.DS_Store
-Thumbs.db
+.supabase
+coverage
